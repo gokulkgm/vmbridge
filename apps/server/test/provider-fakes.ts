@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { Sandbox as RailwaySandbox, type ExecHandle, type ExecResult, type SandboxCheckpointInfo, type SandboxInfo as RailwayInfo } from "railway";
 import { providers, type Driver } from "../src/providers/index.ts";
 
@@ -64,7 +64,7 @@ export class FakeAccount {
   }
 }
 
-type Route = (account: FakeAccount, call: Call) => Response | Json | Json[] | Promise<Response>;
+type Route = (account: FakeAccount, call: Call) => Response | Json | Json[] | Promise<Response | Json | Json[]>;
 
 const refuse = (status: number, message: string) => Response.json({ message }, { status });
 const missing = () => refuse(404, "It does not exist.");
@@ -445,7 +445,286 @@ export function fakeDocker() {
   return { account, engine, open: (_key?: string, _latest?: () => Record<string, string>): Driver => providers.docker.open({ values: {} }) };
 }
 
-const routes = { bead: e2bRoute, daytona: daytonaRoute, e2b: e2bRoute, freestyle: freestyleRoute, railway: railwayRoute, superserve: superserveRoute };
+
+type BlaxelFile = { type: "file" | "directory"; data: Uint8Array; mode: number; modified: number };
+type BlaxelProcess = { status: string; exitCode: number; stdout: string; stderr: string };
+
+/** Blaxel's control plane plus a small in-memory data plane for each sandbox. */
+const blaxelFiles = new WeakMap<FakeAccount, Map<string, Map<string, BlaxelFile>>>();
+const blaxelProcesses = new WeakMap<FakeAccount, Map<string, Map<string, BlaxelProcess>>>();
+const blaxelRoute: Route = async (account, call) => {
+  const { method, url, headers, body } = call;
+  const sent = headers.get("authorization");
+  if (sent !== `Bearer ${account.key}`) return badKey(sent);
+  if (headers.get("x-blaxel-workspace") !== "fake-workspace") return badKey(null);
+
+  let files = blaxelFiles.get(account);
+  if (!files) blaxelFiles.set(account, (files = new Map()));
+  let processes = blaxelProcesses.get(account);
+  if (!processes) blaxelProcesses.set(account, (processes = new Map()));
+  const fsOf = (id: string) => {
+    let fs = files.get(id);
+    if (!fs) {
+      fs = new Map();
+      fs.set("/", { type: "directory", data: new Uint8Array(), mode: 0o755, modified: Date.now() });
+      files.set(id, fs);
+    }
+    return fs;
+  };
+  const procsOf = (id: string) => {
+    let procs = processes.get(id);
+    if (!procs) processes.set(id, (procs = new Map()));
+    return procs;
+  };
+  const cleanPath = (path: string) => posix.normalize(path.startsWith("/") ? path : `/${path}`);
+  const makeParents = (fs: Map<string, { type: "file" | "directory"; data: Uint8Array; mode: number; modified: number }>, path: string) => {
+    let current = "/";
+    for (const part of path.split("/").filter(Boolean).slice(0, -1)) {
+      current = joinPathForFake(current, part);
+      if (!fs.has(current)) fs.set(current, { type: "directory", data: new Uint8Array(), mode: 0o755, modified: Date.now() });
+    }
+  };
+  const joinPathForFake = (parent: string, name: string) => (parent === "/" ? `/${name}` : `${parent}/${name}`);
+
+  const info = (vm: FakeVm) => {
+    const request = vm.request as {
+      metadata?: { name?: string; externalId?: string; labels?: Json };
+      spec?: Json;
+    };
+    return {
+      metadata: {
+        name: vm.id,
+        externalId: request.metadata?.externalId,
+        labels: request.metadata?.labels ?? {},
+        url: `https://sandbox-${vm.id}.blaxel.test`,
+        createdAt: vm.createdAt,
+      },
+      spec: request.spec ?? {},
+      state: vm.awake ? "RUNNING" : "STANDBY",
+      status: "DEPLOYED",
+    };
+  };
+
+  const dataMatch = /^sandbox-(.+)\.blaxel\.test$/.exec(url.host);
+  if (dataMatch) {
+    const id = dataMatch[1]!;
+    const vm = account.vms.get(id);
+    if (!vm) return missing();
+    if (url.pathname === "/health") return new Response(null, { status: account.setupFails ? 500 : 200 });
+    if (url.pathname === "/standby" && method === "POST") {
+      vm.awake = false;
+      return new Response(null, { status: 202 });
+    }
+    if (url.pathname === "/resume" && method === "POST") {
+      vm.awake = true;
+      return new Response(null, { status: 200 });
+    }
+
+    if (url.pathname === "/process" && method === "POST") {
+      const command = String(body.command ?? "");
+      const name = String(body.name ?? crypto.randomUUID());
+      const chmod = /^chmod ([0-7]+) '([^']+)'$/.exec(command);
+      if (chmod) {
+        const file = fsOf(id).get(cleanPath(chmod[2]!));
+        if (file) file.mode = Number.parseInt(chmod[1]!, 8);
+      }
+      let stdout = "";
+      let stderr = "";
+      const echo = /^echo(?: -n)? (.*?)(?: >&2)?$/.exec(command);
+      if (echo) {
+        const text = echo[1]!.replace(/^['"]|['"]$/g, "") + (command.startsWith("echo -n") ? "" : "\n");
+        if (command.endsWith(">&2")) stderr = text;
+        else stdout = text;
+      }
+      const exit = /(?:^|&&|;|\s)exit (\d+)$/.exec(command);
+      const running = /^sleep \d+/.test(command);
+      const fails = account.setupFails;
+      const process = {
+        status: running ? "running" : "completed",
+        exitCode: fails ? 1 : exit ? Number(exit[1]) : chmod && !fsOf(id).get(cleanPath(chmod[2]!)) ? 1 : 0,
+        stdout,
+        stderr: fails ? "setup failed" : stderr,
+      };
+      procsOf(id).set(name, process);
+      return Response.json({ ...body, name, pid: "7", ...process, logs: "" });
+    }
+    const processMatch = /^\/process\/([^/]+)(\/logs\/stream|\/wait|\/stdin|\/kill)?$/.exec(url.pathname);
+    if (processMatch) {
+      const name = decodeURIComponent(processMatch[1]!);
+      const action = processMatch[2] ?? "";
+      const process = procsOf(id).get(name);
+      if (!process) return missing();
+      if (action === "/logs/stream") {
+        const events = [
+          ...(process.stdout ? [{ type: "stdout", data: process.stdout }] : []),
+          ...(process.stderr ? [{ type: "stderr", data: process.stderr }] : []),
+        ];
+        return new Response(`${events.map((event) => JSON.stringify(event)).join("\n")}\n`, { headers: { "content-type": "application/x-ndjson" } });
+      }
+      if (action === "/wait") {
+        if (process.status === "running") {
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, 500);
+            call.request.signal.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                reject(new DOMException("The operation was aborted.", "AbortError"));
+              },
+              { once: true },
+            );
+          });
+        }
+        return Response.json({ name, pid: "7", command: "", workingDir: "/", startedAt: new Date().toISOString(), completedAt: new Date().toISOString(), logs: "", ...process });
+      }
+      if (action === "/stdin") return new Response(null, { status: 200 });
+      if (action === "/kill") {
+        process.status = "killed";
+        process.exitCode = 137;
+        return new Response(null, { status: 200 });
+      }
+      return Response.json({ name, pid: "7", command: "", workingDir: "/", startedAt: new Date().toISOString(), completedAt: new Date().toISOString(), logs: "", ...process });
+    }
+
+    if (url.pathname.startsWith("/filesystem/")) {
+      const path = cleanPath(decodeURIComponent(url.pathname.slice("/filesystem/".length)));
+      const fs = fsOf(id);
+      const entry = fs.get(path);
+      if (method === "HEAD") {
+        const responseHeaders = new Headers();
+        if (entry) {
+          responseHeaders.set("x-file-type", entry.type);
+          responseHeaders.set("x-file-mode", (entry.mode & 0o7777).toString(8));
+          responseHeaders.set("content-length", String(entry.type === "file" ? entry.data.length : 0));
+          responseHeaders.set("last-modified", new Date(entry.modified).toUTCString());
+        }
+        return new Response(null, { status: 200, headers: responseHeaders });
+      }
+      if (!entry && method === "GET") return missing();
+      if (method === "GET" && entry?.type === "file") {
+        const range = /^bytes=(\d+)-(\d+)?$/.exec(headers.get("range") ?? "");
+        const data = entry.data;
+        if (range) {
+          const start = Number(range[1]);
+          const end = Math.min(data.length - 1, range[2] === undefined ? data.length - 1 : Number(range[2]));
+          return new Response(data.subarray(start, end + 1), { status: 206 });
+        }
+        return new Response(data, { headers: { "content-type": "application/octet-stream" } });
+      }
+      if (method === "GET" && entry?.type === "directory") {
+        const filesOut: Json[] = [];
+        const directories: Json[] = [];
+        for (const [candidate, child] of fs) {
+          if (candidate === path || posix.dirname(candidate) !== path) continue;
+          const row = { path: candidate, name: posix.basename(candidate) };
+          if (child.type === "directory") directories.push(row);
+          else {
+            filesOut.push({
+              ...row,
+              size: child.data.length,
+              permissions: `-${(child.mode & 0o777).toString(8).padStart(3, "0")}`,
+              lastModified: new Date(child.modified).toISOString(),
+              owner: "root",
+              group: "root",
+            });
+          }
+        }
+        return Response.json({ path, name: posix.basename(path), files: filesOut, subdirectories: directories });
+      }
+      if (method === "PUT") {
+        const type = headers.get("content-type") ?? "";
+        if (type.includes("multipart/form-data")) {
+          const form = await call.request.formData();
+          const file = form.get("file");
+          if (!(file instanceof Blob)) return refuse(400, "missing 'file' field in multipart form");
+          const data = new Uint8Array(await file.arrayBuffer());
+          const permissionsText = form.get("permissions");
+          const mode = typeof permissionsText === "string" && permissionsText ? Number.parseInt(permissionsText, 8) : 0o644;
+          makeParents(fs, path);
+          const existed = fs.get(path);
+          fs.set(path, { type: "file", data, mode: existed?.mode ?? mode, modified: Date.now() });
+          return Response.json({ path, message: "Binary file uploaded successfully" });
+        }
+        if ((body as { isDirectory?: boolean }).isDirectory === true) {
+          makeParents(fs, `${path}/`);
+          fs.set(path, { type: "directory", data: new Uint8Array(), mode: 0o755, modified: Date.now() });
+          return Response.json({ path, message: "Directory created successfully" });
+        }
+        return refuse(400, "Unsupported filesystem write.");
+      }
+      if (method === "DELETE") {
+        if (!entry) return missing();
+        const descendants = [...fs.keys()].filter((candidate) => candidate.startsWith(`${path}/`));
+        if (entry.type === "directory" && descendants.length > 0 && url.searchParams.get("recursive") !== "true") return refuse(422, "Directory is not empty");
+        fs.delete(path);
+        for (const descendant of descendants) fs.delete(descendant);
+        return Response.json({ message: "Deleted" });
+      }
+    }
+    return missing();
+  }
+
+  const path = url.pathname.replace(/^\/v0/, "");
+  if (path === "/locations") return Response.json([{ region: "us-pdx-1", displayName: "Portland, US" }]);
+  if (path === "/sandboxes" && method === "POST") {
+    if (account.refuseCreate) return Response.json({ code: account.refuseCreate === 429 ? "QUOTA_EXCEEDED" : "UNAVAILABLE", message: "No VM for you." }, { status: account.refuseCreate });
+    const metadata = (body.metadata ?? {}) as { name?: string };
+    const name = metadata.name;
+    if (!name) return refuse(400, "A sandbox name is required.");
+    const existing = account.vms.get(name);
+    if (existing) {
+      if (url.searchParams.get("createIfNotExist") === "true") return Response.json(info(existing));
+      return Response.json({ code: "ALREADY_EXISTS", message: "The sandbox exists." }, { status: 409 });
+    }
+    const vm: FakeVm = { id: name, awake: true, request: body, createdAt: new Date().toISOString() };
+    account.vms.set(name, vm);
+    return Response.json(info(vm));
+  }
+  if (path === "/sandboxes" && method === "GET") {
+    return Response.json({ data: [...account.vms.values()].map(info), meta: { hasMore: false, nextCursor: "" } });
+  }
+  const byExternal = /^\/sandboxes\/by-external-id\/([^/]+)$/.exec(path);
+  if (byExternal && method === "GET") {
+    const key = decodeURIComponent(byExternal[1]!);
+    const vm = [...account.vms.values()].find((candidate) => (candidate.request.metadata as { externalId?: string } | undefined)?.externalId === key);
+    return vm ? Response.json(info(vm)) : missing();
+  }
+
+  const previewMatch = /^\/sandboxes\/([^/]+)\/previews(?:\/([^/]+)(?:\/tokens)?)?$/.exec(path);
+  if (previewMatch) {
+    const vm = account.vms.get(decodeURIComponent(previewMatch[1]!));
+    if (!vm) return missing();
+    const previewName = previewMatch[2] ? decodeURIComponent(previewMatch[2]) : undefined;
+    if (!previewName && method === "POST") {
+      return Response.json({ metadata: { name: (body.metadata as { name?: string } | undefined)?.name, resourceName: vm.id }, spec: { ...(body.spec as Json), url: `https://preview-${vm.id}.blaxel.test` } });
+    }
+    if (!previewName) return missing();
+    if (!url.pathname.endsWith("/tokens") && method === "GET") {
+      return Response.json({ metadata: { name: previewName, resourceName: vm.id }, spec: { port: 3773, public: false, url: `https://preview-${vm.id}.blaxel.test` } });
+    }
+    if (url.pathname.endsWith("/tokens") && method === "GET") return Response.json([]);
+    if (url.pathname.endsWith("/tokens") && method === "POST") {
+      return Response.json({ metadata: { name: `token-${Date.now()}` }, spec: { token: "preview-token", expiresAt: new Date(Date.now() + 86_400_000).toISOString(), expired: false } });
+    }
+  }
+
+  const sandboxMatch = /^\/sandboxes\/([^/]+)$/.exec(path);
+  if (sandboxMatch) {
+    const id = decodeURIComponent(sandboxMatch[1]!);
+    const vm = account.vms.get(id);
+    if (!vm) return missing();
+    if (method === "DELETE") {
+      account.vms.delete(id);
+      files.delete(id);
+      processes.delete(id);
+      return Response.json(info(vm));
+    }
+    if (method === "GET") return Response.json(info(vm));
+  }
+  return missing();
+};
+
+const routes = { bead: e2bRoute, blaxel: blaxelRoute, daytona: daytonaRoute, e2b: e2bRoute, freestyle: freestyleRoute, railway: railwayRoute, superserve: superserveRoute };
 export type FakedProvider = keyof typeof routes | "docker";
 
 /** Points the global fetch at a new, empty account of this provider, until `restoreProviders`. */
@@ -465,7 +744,7 @@ export function fakeProvider(id: FakedProvider) {
   if (id === "railway") restores.push(fakeRailwayGuest(account));
   /** VM Bridge's driver on this account, with the right key unless told otherwise. */
   const open = (key: string = account.key, latest?: () => Record<string, string>): Driver =>
-    providers[id].open({ values: id === "railway" ? { token: key, environmentId: "env-1" } : { apiKey: key }, latest });
+    providers[id].open({ values: id === "railway" ? { token: key, environmentId: "env-1" } : id === "blaxel" ? { apiKey: key, workspace: "fake-workspace" } : { apiKey: key }, latest });
   return { account, open };
 }
 

@@ -1,5 +1,6 @@
 import type { Estimate, PastProviderId, PricedSize, ProviderId, ProviderInfo, ProviderPricing, VmShape, VmSize } from "@vmbridge/contracts";
 import { agent37Rates } from "./providers/agent37.ts";
+import { blaxelRates } from "./providers/blaxel.ts";
 import { isProvider, providers, sizeOf } from "./providers/index.ts";
 import { microsandboxRates } from "./providers/microsandbox.ts";
 
@@ -54,6 +55,17 @@ const published: Record<ProviderId, Published> = {
     snapshots: "Billed per GB of data they hold, by the month.",
     plans: "Your AWS account's spot prices. VM Bridge reads the price of each VM's machine, its disk and its public IPv4 address.",
     caveat: "Costs use the price when each VM woke. Spot prices change while it runs, and snapshots and data transfer are left out.",
+  },
+  blaxel: {
+    source: "https://docs.blaxel.ai/pricing",
+    asOf: "2026-12-28",
+    running: { vcpuHour: 0, gibHour: blaxelRates.gibHour },
+    asleep: null,
+    storageGibMonth: blaxelRates.standbyStorageGibMonth,
+    sleeping: "Standby uses no compute. Its saved memory and filesystem bill as usage-based snapshot storage, whose size Blaxel does not report.",
+    snapshots: "Manual snapshots are private preview. Standby storage is $0.20 per GB a month, usage-based.",
+    plans: "Pay as you go. Sandboxes bill per allocated GB-second while active.",
+    caveat: "Sleep charges depend on the retained standby snapshot size, which Blaxel does not expose.",
   },
   boat: {
     source: "https://docs.boat.dev/pricing",
