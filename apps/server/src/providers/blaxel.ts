@@ -95,9 +95,9 @@ export interface BlaxelOptions {
   requestTimeoutMs?: number;
 }
 
-const defaultImage = "blaxel/base-image:latest";
+// Debian/glibc rather than blaxel/base-image (Alpine/musl): the T3 runtime refuses musl.
+const defaultImage = "blaxel/node-slim:latest";
 const controlPlane = "https://api.blaxel.ai/v0";
-const runPlane = "https://run.blaxel.ai";
 const apiVersion = "2026-09-22";
 const tokenPattern = /(?:bl|blaxel)_[A-Za-z0-9_-]{12,}/g;
 const truncationMarker = "[... truncated, see the process log file for the full output ...]\n";
@@ -183,7 +183,9 @@ function fnv1a(text: string, seed: number) {
 
 function sandboxName(key: string | undefined) {
   if (!key) return `vb-${crypto.randomUUID().replaceAll("-", "").slice(0, 16)}`;
-  const readable = key.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 26) || "vm";
+  // Trimming before the length limit is not enough: the cut itself can end on a hyphen, and Blaxel
+  // rejects a double hyphen when the hash separator is appended.
+  const readable = key.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 26).replace(/^-+|-+$/g, "") || "vm";
   return `vb-${readable}-${fnv1a(key, 0x811c9dc5)}${fnv1a(key, 0x811c9dc5 ^ 0x9e3779b9)}`.slice(0, 49);
 }
 
@@ -236,7 +238,7 @@ function parseNdjsonEvents(
 }
 
 /** Blaxel as a sandbox-sdk Provider. */
-export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "pause"> & {
+export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "pause" | "network-policy"> & {
   readonly api: HttpClient<"control" | "data">;
   machine(id: string): Promise<MachineInfo>;
   reachableHosts(id: string): Promise<string[] | null>;
@@ -244,7 +246,7 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
   regions(): Promise<SelectOption[]>;
 } {
   const controlRoot = (options.controlPlaneUrl ?? controlPlane).replace(/\/+$/, "");
-  const runRoot = (options.runUrl ?? runPlane).replace(/\/+$/, "");
+  const runRoot = options.runUrl?.replace(/\/+$/, "");
   const image = options.image ?? defaultImage;
   const requestTimeoutMs = options.requestTimeoutMs ?? 60_000;
   const seenKeys = new Set<string>();
@@ -286,19 +288,18 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
   }
 
   async function dataUrl(sandboxId?: string) {
-    if (!sandboxId) return `${runRoot}/${workspace()}`;
+    if (!sandboxId) {
+      if (runRoot) return `${runRoot}/${workspace()}`;
+      throw fail("a sandbox ID is needed for a sandbox data-plane request", "invalid_argument");
+    }
     const cached = sandboxUrls.get(sandboxId);
     if (cached) return cached;
-    try {
-      const sandbox = await readControl(sandboxId);
-      const url = sandbox.metadata?.url;
-      if (url) return url.replace(/\/+$/, "");
-    } catch (error) {
-      // A missing sandbox can still use the shared run endpoint for its final cleanup response; an unreachable
-      // control plane must not silently redirect data-plane traffic there instead of surfacing its own failure.
-      if (!(error instanceof SandboxError) || error.code !== "not_found") throw error;
-    }
-    return `${runRoot}/${workspace()}/sandboxes/${sandboxId}`;
+    const sandbox = await readControl(sandboxId);
+    const url = sandbox.metadata?.url;
+    if (url) return url.replace(/\/+$/, "");
+    if (runRoot) return `${runRoot}/${workspace()}/sandboxes/${sandboxId}`;
+    // Blaxel's docs explicitly say not to guess workload URLs or use run.blaxel.ai; metadata.url is canonical.
+    throw fail(`sandbox ${sandboxId} did not report its data-plane URL`, "provider", sandboxId);
   }
 
   http = createHttpClient<"control" | "data">({
@@ -393,6 +394,9 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
           },
         }
       : undefined;
+    const env = { ...(input.env ?? {}) };
+    // Node 24 can use the proxy Blaxel injects, but only when asked. Git, curl, pip and Python already honor it.
+    if (network && env.NODE_USE_ENV_PROXY === undefined) env.NODE_USE_ENV_PROXY = "1";
     const body = {
       metadata: {
         name,
@@ -406,7 +410,7 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
           generation: "mk3",
           ...(memoryMb ? { memory: memoryMb } : {}),
           ports: (input.ports ?? []).map((target) => ({ target, protocol: "HTTP" })),
-          envs: Object.entries(input.env ?? {}).map(([name, value]) => ({
+          envs: Object.entries(env).map(([name, value]) => ({
             name,
             value,
             secret: input.secretNames?.includes(name) === true,
@@ -439,6 +443,7 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
         body,
         timeoutMs: Math.min(55_000, timeoutMs),
         signal: input.signal,
+        detail: "message",
       });
     } catch (error) {
       input.signal?.throwIfAborted();
@@ -716,7 +721,7 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
 
   const filePath = (path: string) => `/filesystem/${encodeURIComponent(path)}`;
 
-  const provider: Provider<unknown, "size" | "pause"> & {
+  const provider: Provider<unknown, "size" | "pause" | "network-policy"> & {
     readonly api: HttpClient<"control" | "data">;
     machine(id: string): Promise<MachineInfo>;
     reachableHosts(id: string): Promise<string[] | null>;
@@ -726,9 +731,7 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
     name: "blaxel",
     keyMode: "exact",
     procActivity: true,
-    // Firewall enforcement is generation-dependent and still needs a live restricted-host check, so do not
-    // advertise network-policy yet. The create payload and readback are implemented for validation.
-    capabilities: new Set(["size", "pause"]),
+    capabilities: new Set(["size", "pause", "network-policy"]),
     api: http,
 
     async create(input) {
@@ -743,7 +746,7 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
       const id = sandbox.metadata?.name ?? name;
       try {
         await waitForDataPlane(id, 60_000, input.signal);
-        // blaxel/base-image uses /blaxel as its home and does not create the SDK's portable workspace.
+        // Blaxel images use /blaxel as their home and do not create the SDK's portable workspace.
         await http.request({
           method: "PUT",
           plane: "data",
@@ -767,6 +770,7 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
           signal: findOptions?.signal,
         });
         await remember(sandbox);
+        if (terminalSandboxes.has(sandbox.status ?? "")) return undefined;
         return toSandboxInfo(sandbox);
       } catch (error) {
         if (error instanceof SandboxError && error.code === "not_found") return undefined;
@@ -775,7 +779,11 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
     },
 
     async connect(id) {
-      return toSandboxInfo(await readControl(id));
+      const sandbox = await readControl(id);
+      // Blaxel deletion is asynchronous and a DELETING/TERMINATED record can remain visible briefly. VM Bridge
+      // treats those records as gone, both for exact-key reuse and for the SDK's immediate post-delete connect check.
+      if (terminalSandboxes.has(sandbox.status ?? "")) throw fail(`sandbox ${id} is gone`, "not_found", id);
+      return toSandboxInfo(sandbox);
     },
 
     async list(labels) {
@@ -789,9 +797,10 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
         });
         const items = Array.isArray(page) ? page : (page.data ?? []);
         for (const sandbox of items) {
+          await remember(sandbox);
+          if (terminalSandboxes.has(sandbox.status ?? "")) continue;
           const info = toSandboxInfo(sandbox);
           if (Object.entries(labels).every(([name, value]) => sandbox.metadata?.labels?.[name] === value)) out.push(info);
-          await remember(sandbox);
         }
         const meta = Array.isArray(page) ? undefined : page.meta;
         if (!meta?.hasMore || !meta.nextCursor) return out;
@@ -859,10 +868,6 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
 
     files: {
       writeCreatesParents: true,
-      // blaxel/base-image includes python3, writes truncate in place, and Go ReadDir is name-sorted.
-      editInGuest: "in-place",
-      listOrder: "name",
-      guestInput: async () => "stdin",
 
       async read(id, path) {
         const response = await http.request({
@@ -1129,7 +1134,8 @@ export function blaxel(options: BlaxelOptions): Provider<unknown, "size" | "paus
           .map((location) => {
             const value = location.region ?? location.name;
             if (!value || (location.status && location.status !== "healthy")) return undefined;
-            const place = [location.location, location.country].filter(Boolean).join(", ");
+            const country = location.country?.toUpperCase();
+            const place = [location.location, country].filter(Boolean).join(", ");
             return { value, label: place || location.displayName || value };
           })
           .filter((location): location is SelectOption => location !== undefined)
@@ -1176,8 +1182,8 @@ export const blaxelProvider: ProviderDefinition = {
     { key: "workspace", label: "Workspace", kind: "text", required: true, help: "The workspace slug in your Blaxel console URL." },
     regionField([
       { value: "", label: "Closest to you" },
-      { value: "us-pdx-1", label: "Portland, US" },
-      { value: "us-was-1", label: "Washington, US" },
+      { value: "us-pdx-1", label: "Oregon, US" },
+      { value: "us-was-1", label: "Ashburn, Virginia, US" },
       { value: "eu-lon-1", label: "London, EU" },
       { value: "eu-fra-1", label: "Frankfurt, EU" },
     ]),
@@ -1186,8 +1192,9 @@ export const blaxelProvider: ProviderDefinition = {
     sleep: "pause",
     keepsDisk: true,
     keepsMemory: true,
+    limitsInternet: true,
   },
-  sizes: [shape(4, 8), shape(8, 16), shape(16, 32)],
+  sizes: [shape(2, 4), shape(4, 8), shape(8, 16), shape(16, 32)],
   defaultSize: "4x8",
   idleMinutes: 15,
 

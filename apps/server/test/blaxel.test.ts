@@ -29,7 +29,7 @@ describe("Blaxel", () => {
     });
     const request = fake.account.vms.get(sandbox.id)!.request as {
       metadata: { name: string; externalId: string; labels: Record<string, string> };
-      spec: { runtime: { generation?: string; memory: number; ports: { target: number; protocol: string }[] }; network: { firewall: { rulesets: string[] }; proxy: { routing: string[]; allowedDomains: string[] } } };
+      spec: { runtime: { generation?: string; memory: number; ports: { target: number; protocol: string }[]; envs: { name: string; value: string; secret: boolean }[] }; network: { firewall: { rulesets: string[] }; proxy: { routing: string[]; allowedDomains: string[] } } };
     };
     expect(request.metadata.name).toBe(sandbox.id);
     expect(request.metadata.name).toMatch(/^vb-vm-1-[0-9a-f]{16}$/);
@@ -45,7 +45,15 @@ describe("Blaxel", () => {
       firewall: { rulesets: ["proxy"] },
       proxy: { routing: [], allowedDomains: ["github.com", "*.github.com"] },
     });
+    expect(request.spec.runtime.envs).toContainEqual({ name: "NODE_USE_ENV_PROXY", value: "1", secret: false });
     expect(await fake.open().reachableHosts?.(sandbox.id)).toEqual(["github.com", "*.github.com"]);
+  });
+
+  test("does not make a double-hyphen name when the readable key prefix ends in one", async () => {
+    const provider = fakeProvider("blaxel").open().sdk!;
+    const sandbox = await provider.create({ key: `${"a".repeat(25)}-z`, labels: {}, size: { cpu: 2, memoryMb: 4096 } });
+    expect(sandbox.id).not.toInclude("--");
+    expect(sandbox.id.length).toBeLessThanOrEqual(49);
   });
 
   test("streams exact process output and returns the exit code", async () => {
