@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Prepares an Amp orb: the Bun that package.json names, and every workspace's dependencies.
+# The menu bar app (apps/menubar) builds only on macOS, so Rust is not installed here.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+step() {
+  local start=$SECONDS
+  echo "==> $*"
+  "$@"
+  echo "    done in $((SECONDS - start))s"
+}
+
+install_bun() {
+  # ~/.local/bin comes before the orb's own Bun on PATH.
+  curl -fsSL --compressed https://bun.sh/install | BUN_INSTALL="$HOME/.local" bash -s "bun-v$1"
+  ln -sf bun "$HOME/.local/bin/bunx"
+  hash -r
+}
+
+bun_version="$(jq -r '.packageManager | ltrimstr("bun@")' package.json)"
+if [ "$(bun --version 2>/dev/null)" != "$bun_version" ]; then step install_bun "$bun_version"; fi
+
+step bun install --frozen-lockfile
+
+guidance="$HOME/.config/amp/AGENTS.md"
+marker="## VM Bridge tests in orbs"
+if ! grep -qxF "$marker" "$guidance" 2>/dev/null; then
+  mkdir -p "$(dirname "$guidance")"
+  cat >>"$guidance" <<EOF
+
+$marker
+
+- Run all tests with \`.agents/isolate bun test --parallel=4 --timeout 20000\`, and types with \`bun run typecheck\`.
+  \`bun run check\` uses 8 workers, which can run a small orb out of memory.
+- Run single test files through \`.agents/isolate\` too. Outside it the tests of VM moves and listening addresses fail:
+  orbs mirror 127.0.0.1 servers onto the orb's network address. The command inside has no internet.
+EOF
+fi

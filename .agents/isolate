@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Runs a command in a private network, as the current user: .agents/isolate bun run check
+# An Amp orb mirrors every server listening on 127.0.0.1 onto its own network address, and keeps the port for about a
+# second after the server closes. The tests of VM moves and listening addresses fail because of that.
+# The command has no internet.
+set -euo pipefail
+[ $# -gt 0 ] || { echo "Usage: .agents/isolate <command> [args...]" >&2; exit 2; }
+exec sudo --preserve-env unshare --net bash -c '
+  set -euo pipefail
+  ip link set lo up
+  # A stand-in local network address, for the tests that need one.
+  ip link add lan0 type dummy
+  ip addr add 10.90.0.1/24 dev lan0
+  ip link set lan0 up
+  uid=$1 gid=$2 user=$3 home=$4 path=$5
+  shift 5
+  exec setpriv --reuid="$uid" --regid="$gid" --init-groups env USER="$user" LOGNAME="$user" HOME="$home" PATH="$path" "$@"
+' isolate "$(id -u)" "$(id -g)" "$(id -un)" "$HOME" "$PATH" "$@"
