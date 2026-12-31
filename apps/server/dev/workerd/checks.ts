@@ -7,6 +7,7 @@ import { providers } from "../../src/providers/index.ts";
 const fakeValues: Record<ProviderId, Record<string, string>> = {
   agent37: { apiKey: "sk_live_fake" },
   aws: { accessKeyId: "AKIAFAKE", secretAccessKey: "fake" },
+  blaxel: { apiKey: "bl_fake", workspace: "fake-workspace" },
   boat: { apiKey: "boat_fake" },
   boxd: { apiKey: "bxd_fake" },
   computesdk: { apiKey: "csdk_fake" },

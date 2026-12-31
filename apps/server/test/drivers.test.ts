@@ -19,6 +19,7 @@ const newVm = (id: FakedProvider, more: Partial<CreateVm> = {}): CreateVm => ({
  */
 const asked: Record<FakedProvider, Record<string, unknown>> = {
   bead: { cpuCount: 4, memoryMB: 8192, timeout: 3600, autoPause: true },
+  blaxel: { spec: { runtime: { memory: 8192, ports: [{ target: 3773, protocol: "HTTP" }] } } },
   daytona: { snapshot: "daytona-medium", autoStopInterval: 60, public: false },
   docker: { Image: "node:22-bookworm", HostConfig: { NanoCpus: 2e9, Memory: 4 * 1024 ** 3 } },
   e2b: { templateID: "tpl-4x4", timeout: 3600, autoPause: true },
@@ -105,7 +106,7 @@ describe.each(Object.keys(asked) as FakedProvider[])("%s", (id) => {
     const { account, open } = fakeProvider(id);
     account.refuseCreate = 429;
     await expect(open().create(newVm(id))).rejects.toMatchObject({ code: "quota" });
-    await expect(open().create(newVm(id), "base-1")).rejects.toMatchObject({ code: "quota" });
+    await expect(open().create(newVm(id), id === "blaxel" ? undefined : "base-1")).rejects.toMatchObject({ code: "quota" });
     expect(account.vms.size).toBe(0);
   });
 
@@ -123,12 +124,12 @@ describe.each(Object.keys(asked) as FakedProvider[])("%s", (id) => {
   test("a VM that cannot be set up is deleted again", async () => {
     const { account, open } = fakeProvider(id);
     account.setupFails = true;
-    await expect(open().create(newVm(id), account.snapshot("base-1"))).rejects.toThrow();
+    await expect(open().create(newVm(id), id === "blaxel" ? undefined : account.snapshot("base-1"))).rejects.toThrow();
     expect(account.sent(/^POST /).length).toBeGreaterThan(0);
     expect(account.vms.size).toBe(0);
   });
 
-  test("a VM becomes a base snapshot new VMs start from, and deleting it twice is fine", async () => {
+  test.skipIf(id === "blaxel")("a VM becomes a base snapshot new VMs start from, and deleting it twice is fine", async () => {
     const { account, open } = fakeProvider(id);
     const driver = open();
     const builder = await driver.create(newVm(id));
@@ -148,7 +149,7 @@ describe.each(Object.keys(asked) as FakedProvider[])("%s", (id) => {
 
 describe("a create sent again", () => {
   // Daytona's own create does not look the key up first.
-  test.each(["bead", "docker", "e2b", "freestyle", "railway", "superserve"] as const)("on %s finds the VM the first one made", async (id) => {
+  test.each(["bead", "blaxel", "docker", "e2b", "freestyle", "railway", "superserve"] as const)("on %s finds the VM the first one made", async (id) => {
     const { account, open } = fakeProvider(id);
     const first = await open().create(newVm(id));
     const second = await open().create(newVm(id));

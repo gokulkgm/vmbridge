@@ -1,7 +1,7 @@
 // Live test against a running VM Bridge and a real provider. It creates a VM and deletes it at the end.
 // It talks to VM Bridge the way T3 Code does: a pairing link, a bearer token and the RPC WebSocket.
 //
-//   bun scripts/live.ts <provider> [--agent] [--keep] [--base http://127.0.0.1:3790]
+//   bun scripts/live.ts <provider> [--agent] [--keep] [--base http://127.0.0.1:3790] [--size 2x4]
 //
 // Reads the dashboard key from VMBRIDGE_KEY_FILE. --agent also runs one agent turn, which uses inference.
 //
@@ -21,6 +21,7 @@ const { values, positionals } = parseArgs({
     checks: { type: "boolean", default: false },
     minutes: { type: "string", default: "60" },
     repo: { type: "string", default: "https://github.com/octocat/Hello-World.git" },
+    size: { type: "string" },
   },
 });
 const provider = positionals[0];
@@ -167,7 +168,15 @@ async function poll<T>(what: string, timeoutMs: number, check: () => Promise<T |
 
 let vmId: string | undefined;
 let client: Client | undefined;
+let previousVmSizes: Record<string, string> | undefined;
 try {
+  // A size constrains both the first VM and the one a clone is placed on, whose placement otherwise uses the dashboard default.
+  if (values.size) {
+    const before = await admin<{ settings: { vmSizes: Record<string, string> } }>("GET", "/overview");
+    previousVmSizes = before.settings.vmSizes ?? {};
+    await admin("PUT", "/settings", { vmSizes: { ...previousVmSizes, [provider]: values.size } });
+  }
+
   // Provider.
   if (values.environment) await admin("PUT", `/providers/${provider}`, { values: { environment: values.environment } });
   await time("add provider", async () => {
@@ -193,7 +202,7 @@ try {
   log("paired and connected");
 
   // A fresh VM on this provider. Cached config or VMs from an earlier provider would hide the real numbers.
-  vmId = (await admin<{ id: string }>("POST", "/vms", {})).id;
+  vmId = (await admin<{ id: string }>("POST", "/vms", values.size ? { size: values.size } : {})).id;
   await time("first VM ready (create, install, start T3)", async () => {
     const deadline = Date.now() + 20 * 60_000;
     for (;;) {
@@ -322,6 +331,9 @@ try {
   }
 } finally {
   client?.close();
+  if (previousVmSizes) {
+    await admin("PUT", "/settings", { vmSizes: previousVmSizes }).catch((error) => log(`could not restore VM sizes: ${error}`));
+  }
   if (vmId && !values.keep) {
     // Every VM the project ended up on, in case a new thread went to an extra VM.
     const project = (await admin<{ projects: Json[] }>("GET", "/overview")).projects.find((entry) => (entry.vmIds as string[]).includes(vmId!));

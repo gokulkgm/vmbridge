@@ -15,6 +15,7 @@ import { Section } from "./Page.tsx";
 const providerColors = {
   agent37: "#c047d1",
   aws: "#1aa3c9",
+  blaxel: "#4f7cff",
   boat: "#3987e5",
   boxd: "#d95926",
   computesdk: "#94a3b8",

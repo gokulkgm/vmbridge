@@ -11,6 +11,7 @@ import { Sandbox } from "railway";
 import { agent37Provider } from "./agent37.ts";
 import { awsProvider } from "./aws.ts";
 import { beadProvider } from "./bead.ts";
+import { blaxelProvider } from "./blaxel.ts";
 import { boatProvider } from "./boat.ts";
 import { boxdWeb, boxdWebError, useBoxdWeb, type BoxdWebClient } from "./boxd-web.ts";
 import { computeSdkProvider } from "./computesdk.ts";
@@ -459,6 +460,7 @@ const superserveProvider: ProviderDefinition = {
 export const providers: Record<ProviderId, ProviderDefinition> = {
   agent37: agent37Provider,
   aws: awsProvider,
+  blaxel: blaxelProvider,
   boat: boatProvider,
   boxd: boxdProvider,
   computesdk: computeSdkProvider,
